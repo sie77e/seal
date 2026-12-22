@@ -1,16 +1,15 @@
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 from collections.abc import Iterable, Sequence
-from dataclasses import asdict
 from pathlib import Path
 
 from seal import __version__
 from seal.config import ConfigError, FailOn, ScanConfig
-from seal.core.models import Finding, ScanResult, Severity
+from seal.core.models import Finding, Severity
 from seal.core.scanner import scan_directory
+from seal.reporters import format_result
 
 
 def exit_code_for_findings(findings: Iterable[Finding], fail_on: FailOn) -> int:
@@ -62,30 +61,8 @@ def _scan(args: argparse.Namespace) -> int:
         raise ConfigError(f"path does not exist or is not a directory: {config.root}")
 
     result = scan_directory(config)
-    if config.output_format == "json":
-        _print_json(result)
-    else:
-        _print_text(result)  # also covers markdown until its reporter exists
+    print(format_result(result, config.output_format))
     return exit_code_for_findings(result.findings, config.fail_on)
-
-
-def _print_json(result: ScanResult) -> None:
-    findings = [asdict(f) | {"severity": f.severity.name} for f in result.findings]
-    report = {
-        "discovered": len(result.scanned_files),
-        "skipped": len(result.skipped_files),
-        "findings": findings,
-    }
-    print(json.dumps(report))
-
-
-def _print_text(result: ScanResult) -> None:
-    print(f"Discovered: {len(result.scanned_files)}")
-    print(f"Skipped: {len(result.skipped_files)}")
-    print(f"Findings: {len(result.findings)}")
-    for f in result.findings:
-        print(f"[{f.severity.name}] {f.path}:{f.line} - {f.message}")
-        print(f"    {f.remediation}")
 
 
 if __name__ == "__main__":

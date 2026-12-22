@@ -8,6 +8,7 @@ from seal.core.discovery import discover
 from seal.core.models import Finding, ScanResult, SkippedFile
 from seal.core.rules_docker import check_dockerfile, is_dockerfile_path
 from seal.core.rules_gitignore import check_gitignore
+from seal.core.rules_secrets import check_secrets
 
 
 def scan_directory(config: ScanConfig) -> ScanResult:
@@ -23,8 +24,10 @@ def scan_directory(config: ScanConfig) -> ScanResult:
 
     # Read directly, not from scanned_files: an excluded or binary (e.g. UTF-16)
     # .gitignore still exists and must not be reported as missing.
+    gitignore: str | None = None
     try:
-        findings += check_gitignore(read(".gitignore"))
+        gitignore = read(".gitignore")
+        findings += check_gitignore(gitignore)
     except FileNotFoundError:
         findings += check_gitignore(None)
     except (FileTooLargeError, PathEscapeError):
@@ -33,11 +36,16 @@ def scan_directory(config: ScanConfig) -> ScanResult:
         unreadable.add(".gitignore")
 
     for rel in result.scanned_files:
+        if rel in unreadable:
+            continue
+        try:
+            content = gitignore if rel == ".gitignore" and gitignore is not None else read(rel)
+        except OSError:
+            unreadable.add(rel)
+            continue
+        findings += check_secrets(rel, content)
         if is_dockerfile_path(rel):
-            try:
-                findings += check_dockerfile(rel, read(rel))
-            except OSError:
-                unreadable.add(rel)
+            findings += check_dockerfile(rel, content)
 
     skipped = [item for item in result.skipped_files if item.path not in unreadable]
     skipped += [SkippedFile(rel, "unreadable") for rel in unreadable]

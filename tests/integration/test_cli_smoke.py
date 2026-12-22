@@ -143,16 +143,48 @@ def test_json_findings_schema_and_order(tmp_path: Path, capsys: pytest.CaptureFi
     ]
 
 
-@pytest.mark.parametrize("output_format", ["terminal", "markdown"])
-def test_text_output_lists_findings(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], output_format: str
-) -> None:
-    assert main(["scan", str(tmp_path), "--format", output_format]) == 1
+def test_terminal_output_lists_findings(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["scan", str(tmp_path), "--format", "terminal"]) == 1
     lines = capsys.readouterr().out.splitlines()
 
     assert lines[:3] == ["Discovered: 0", "Skipped: 0", "Findings: 1"]
     assert lines[3].startswith("[HIGH] .gitignore:1 - ")
     assert lines[4].startswith("    ")
+
+
+@pytest.mark.parametrize("output_format", ["terminal", "json", "markdown"])
+@pytest.mark.parametrize(("suffix", "expected"), [("", 1), ("  # seal:ignore", 0)])
+def test_secret_is_reported_redacted_or_suppressed(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    output_format: str,
+    suffix: str,
+    expected: int,
+) -> None:
+    value = "".join(["gh", "p_", "a1B2c3" * 6])
+    (tmp_path / ".gitignore").write_text(SAFE_GITIGNORE, encoding="utf-8")
+    (tmp_path / "app.py").write_text(f"KEY = '{value}'{suffix}\n", encoding="utf-8")
+
+    assert main(["scan", str(tmp_path), "--format", output_format]) == expected
+    captured = capsys.readouterr()
+
+    assert value not in captured.out + captured.err
+    assert ("SECRET002" in captured.out or "app.py:1" in captured.out) == bool(expected)
+
+
+def test_each_discovered_file_is_read_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / ".gitignore").write_text(SAFE_GITIGNORE, encoding="utf-8")
+    (tmp_path / "Dockerfile").write_text("FROM python\n", encoding="utf-8")
+    reads: list[str] = []
+
+    def spy(path: Path, max_bytes: int) -> str:
+        reads.append(path.name)
+        return path.read_text(encoding="utf-8")
+
+    monkeypatch.setattr("seal.core.scanner.read_text", spy)
+    scan_directory(ScanConfig.from_sources(tmp_path, env={}))
+
+    assert sorted(reads) == [".gitignore", "Dockerfile"]
 
 
 def test_excluded_dockerfile_is_not_checked(
