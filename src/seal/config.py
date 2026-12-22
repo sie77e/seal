@@ -11,7 +11,7 @@ FailOn = Literal["low", "medium", "high", "critical", "none"]
 
 DEFAULT_FORMAT: OutputFormat = "terminal"
 DEFAULT_FAIL_ON: FailOn = "high"
-DEFAULT_MAX_FILE_BYTES = 1_000_000
+DEFAULT_MAX_FILE_BYTES = 1_048_576
 
 
 class ConfigError(ValueError):

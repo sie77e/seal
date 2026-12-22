@@ -7,7 +7,11 @@ import pytest
 
 from seal import __version__
 from seal.cli import exit_code_for_findings, main
+from seal.config import ScanConfig
 from seal.core.models import Finding, Severity
+from seal.core.scanner import scan_directory
+
+SAFE_GITIGNORE = ".env\n*.pem\n*.key\n"
 
 
 @pytest.fixture(autouse=True)
@@ -20,18 +24,21 @@ def test_json_output_reports_counts(tmp_path: Path, capsys: pytest.CaptureFixtur
     (tmp_path / "a.txt").write_text("a", encoding="utf-8")
     (tmp_path / "b.log").write_text("b", encoding="utf-8")
     (tmp_path / "c.tmp").write_text("c", encoding="utf-8")
+    (tmp_path / ".gitignore").write_text(SAFE_GITIGNORE, encoding="utf-8")
 
     code = main(
         ["scan", str(tmp_path), "--format", "json", "--exclude", "*.log", "--exclude", "*.tmp"]
     )
 
     assert code == 0
-    assert json.loads(capsys.readouterr().out) == {"discovered": 1, "skipped": 2}
+    assert json.loads(capsys.readouterr().out) == {"discovered": 2, "skipped": 2, "findings": []}
 
 
 def test_text_output_reports_counts(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    (tmp_path / ".gitignore").write_text(SAFE_GITIGNORE, encoding="utf-8")
+
     assert main(["scan", str(tmp_path)]) == 0
-    assert capsys.readouterr().out == "Discovered: 0\nSkipped: 0\n"
+    assert capsys.readouterr().out == "Discovered: 1\nSkipped: 0\nFindings: 0\n"
 
 
 @pytest.mark.parametrize("extra", [["--fail-on", "bogus"], ["--max-file-bytes", "-1"]])
@@ -69,7 +76,7 @@ def test_runtime_error_exits_2_without_traceback(
     def fail(config: object) -> None:
         raise PermissionError("denied")
 
-    monkeypatch.setattr("seal.cli.discover", fail)
+    monkeypatch.setattr("seal.cli.scan_directory", fail)
 
     assert main(["scan", str(tmp_path)]) == 2
     assert capsys.readouterr().err == "seal: error: denied\n"
@@ -93,3 +100,94 @@ def test_exit_code_for_findings(fail_on: str, expected: int) -> None:
 
     assert exit_code_for_findings([finding], fail_on) == expected
     assert exit_code_for_findings([], fail_on) == 0
+
+
+@pytest.mark.parametrize(
+    ("gitignore", "fail_on", "expected"),
+    [
+        (SAFE_GITIGNORE, "high", 0),
+        ("*.pem\n*.key\n", "high", 1),
+        (".env\n", "high", 0),
+        (".env\n", "medium", 1),
+        (None, "none", 0),
+    ],
+)
+def test_scan_exit_codes(
+    tmp_path: Path, gitignore: str | None, fail_on: str, expected: int
+) -> None:
+    if gitignore is not None:
+        (tmp_path / ".gitignore").write_text(gitignore, encoding="utf-8")
+
+    assert main(["scan", str(tmp_path), "--fail-on", fail_on]) == expected
+
+
+def test_json_findings_schema_and_order(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    (tmp_path / "svc").mkdir()
+    (tmp_path / "svc" / "Dockerfile").write_text(
+        "FROM python\nEXPOSE 22\nADD a /a\n", encoding="utf-8"
+    )
+
+    assert main(["scan", str(tmp_path), "--format", "json"]) == 1
+    report = json.loads(capsys.readouterr().out)
+
+    assert set(report) == {"discovered", "skipped", "findings"}
+    assert (report["discovered"], report["skipped"]) == (1, 0)
+    keys = {"rule_id", "severity", "path", "line", "message", "remediation"}
+    assert all(set(item) == keys for item in report["findings"])
+    assert [(f["path"], f["line"], f["rule_id"], f["severity"]) for f in report["findings"]] == [
+        (".gitignore", 1, "GITIGNORE001", "HIGH"),
+        ("svc/Dockerfile", 1, "DOCKER001", "HIGH"),
+        ("svc/Dockerfile", 1, "DOCKER002", "HIGH"),
+        ("svc/Dockerfile", 2, "DOCKER004", "HIGH"),
+        ("svc/Dockerfile", 3, "DOCKER003", "MEDIUM"),
+    ]
+
+
+@pytest.mark.parametrize("output_format", ["terminal", "markdown"])
+def test_text_output_lists_findings(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], output_format: str
+) -> None:
+    assert main(["scan", str(tmp_path), "--format", output_format]) == 1
+    lines = capsys.readouterr().out.splitlines()
+
+    assert lines[:3] == ["Discovered: 0", "Skipped: 0", "Findings: 1"]
+    assert lines[3].startswith("[HIGH] .gitignore:1 - ")
+    assert lines[4].startswith("    ")
+
+
+def test_excluded_dockerfile_is_not_checked(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / ".gitignore").write_text(SAFE_GITIGNORE, encoding="utf-8")
+    (tmp_path / "Dockerfile").write_text("FROM python\n", encoding="utf-8")
+
+    assert main(["scan", str(tmp_path), "--exclude", "Dockerfile"]) == 0
+
+
+def test_oversized_gitignore_is_skipped_not_reported_missing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / ".gitignore").write_text(SAFE_GITIGNORE, encoding="utf-8")
+
+    assert main(["scan", str(tmp_path), "--format", "json", "--max-file-bytes", "4"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"discovered": 0, "skipped": 1, "findings": []}
+
+
+def test_read_error_is_recorded_as_unreadable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / ".gitignore").write_text(SAFE_GITIGNORE, encoding="utf-8")
+    (tmp_path / "Dockerfile").write_text("FROM python\n", encoding="utf-8")
+
+    def fail(path: Path, max_bytes: int) -> str:
+        raise PermissionError("denied")
+
+    monkeypatch.setattr("seal.core.scanner.read_text", fail)
+    result = scan_directory(ScanConfig.from_sources(tmp_path, env={}))
+
+    assert result.scanned_files == ()
+    assert [(s.path, s.reason) for s in result.skipped_files] == [
+        (".gitignore", "unreadable"),
+        ("Dockerfile", "unreadable"),
+    ]
+    assert result.findings == ()
